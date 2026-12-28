@@ -95,7 +95,7 @@ pub use wrap_map::{WrapPoint, WrapRow, WrapSnapshot};
 
 use collections::{HashMap, HashSet, IndexSet};
 use gpui::{
-    App, Context, Entity, EntityId, Font, HighlightStyle, Hsla, LineLayout, Pixels, UnderlineStyle,
+    App, Context, Entity, EntityId, Font, HighlightStyle, Hsla, Pixels, ShapedLine, UnderlineStyle,
     WeakEntity,
 };
 use language::{
@@ -2031,7 +2031,7 @@ impl DisplaySnapshot {
             visible_rows: _,
             vertical_scroll_margin: _,
         }: &TextLayoutDetails,
-    ) -> Arc<LineLayout> {
+    ) -> ShapedLine {
         let mut runs = Vec::new();
         let mut line = String::new();
 
@@ -2066,7 +2066,7 @@ impl DisplaySnapshot {
         }
 
         let font_size = editor_style.text.font_size.to_pixels(*rem_size);
-        text_system.layout_line(&line, font_size, &runs, None)
+        text_system.shape_line(line.into(), font_size, &runs, None)
     }
 
     pub fn x_for_display_point(
@@ -2075,7 +2075,7 @@ impl DisplaySnapshot {
         text_layout_details: &TextLayoutDetails,
     ) -> Pixels {
         let line = self.layout_row(display_point.row(), text_layout_details);
-        line.x_for_index(display_point.column() as usize)
+        line.caret_x_for_index(display_point.column() as usize)
     }
 
     pub fn display_column_for_x(
@@ -2085,7 +2085,7 @@ impl DisplaySnapshot {
         details: &TextLayoutDetails,
     ) -> u32 {
         let layout_line = self.layout_row(display_row, details);
-        layout_line.closest_index_for_x(x) as u32
+        layout_line.closest_caret_index_for_x(x) as u32
     }
 
     #[instrument(skip_all)]

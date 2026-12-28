@@ -1897,8 +1897,8 @@ impl Editor {
                     return None;
                 }
 
-                let start_column = layout.closest_index_for_x(start_x) as u32;
-                let end_column = layout.closest_index_for_x(end_x) as u32;
+                let start_column = layout.closest_caret_index_for_x(start_x) as u32;
+                let end_column = layout.closest_caret_index_for_x(end_x) as u32;
 
                 let start = display_map
                     .clip_point(DisplayPoint::new(row, start_column), Bias::Left)

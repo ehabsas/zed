@@ -7,6 +7,7 @@ use crate::{
     scroll::{ScrollOffset, SharedScrollAnchor},
 };
 use gpui::{Pixels, WindowTextSystem};
+use unicode_bidi::BidiInfo;
 use language::{CharClassifier, Point};
 use multi_buffer::{MultiBufferOffset, MultiBufferRow, MultiBufferSnapshot};
 use serde::Deserialize;
@@ -32,6 +33,20 @@ pub struct TextLayoutDetails {
     pub scroll_anchor: SharedScrollAnchor,
     pub visible_rows: Option<f64>,
     pub vertical_scroll_margin: ScrollOffset,
+}
+
+/// Returns true when the character at the caret belongs to a right-to-left run.
+fn caret_is_rtl(map: &DisplaySnapshot, point: DisplayPoint) -> bool {
+    let mut text = String::new();
+    for chunk in map.text_chunks(point.row()) {
+        text.push_str(chunk);
+        if chunk.contains('\n') {
+            break;
+        }
+    }
+    let levels = BidiInfo::new(&text, None).levels;
+    let index = (point.column() as usize).min(text.len().saturating_sub(1));
+    levels.get(index).is_some_and(|level| level.is_rtl())
 }
 
 /// Returns a column to the left of the current point, wrapping
@@ -78,6 +93,168 @@ pub fn right(map: &DisplaySnapshot, mut point: DisplayPoint) -> DisplayPoint {
 pub fn saturating_right(map: &DisplaySnapshot, mut point: DisplayPoint) -> DisplayPoint {
     *point.column_mut() += 1;
     map.clip_point(point, Bias::Right)
+}
+
+/// Visual word movement: on right-to-left lines these invert the logical word
+/// movement so the caret follows the visual order of the text.
+pub fn visual_previous_word_start(
+    map: &DisplaySnapshot,
+    point: DisplayPoint,
+    skip_punctuation: bool,
+) -> DisplayPoint {
+    if caret_is_rtl(map, point) {
+        next_word_end(map, point, skip_punctuation)
+    } else {
+        previous_word_start(map, point, skip_punctuation)
+    }
+}
+
+pub fn visual_next_word_end(
+    map: &DisplaySnapshot,
+    point: DisplayPoint,
+    skip_punctuation: bool,
+) -> DisplayPoint {
+    if caret_is_rtl(map, point) {
+        previous_word_start(map, point, skip_punctuation)
+    } else {
+        next_word_end(map, point, skip_punctuation)
+    }
+}
+
+pub fn visual_previous_subword_start(map: &DisplaySnapshot, point: DisplayPoint) -> DisplayPoint {
+    if caret_is_rtl(map, point) {
+        next_subword_end(map, point)
+    } else {
+        previous_subword_start(map, point)
+    }
+}
+
+pub fn visual_next_subword_end(map: &DisplaySnapshot, point: DisplayPoint) -> DisplayPoint {
+    if caret_is_rtl(map, point) {
+        previous_subword_start(map, point)
+    } else {
+        next_subword_end(map, point)
+    }
+}
+
+/// Visual movement helpers: on right-to-left lines these invert the logical
+/// movement so the caret follows the visual order of the text.
+pub fn visual_previous_word_start_or_newline(
+    map: &DisplaySnapshot,
+    point: DisplayPoint,
+) -> DisplayPoint {
+    if caret_is_rtl(map, point) {
+        next_word_end_or_newline(map, point)
+    } else {
+        previous_word_start_or_newline(map, point)
+    }
+}
+
+pub fn visual_next_word_end_or_newline(
+    map: &DisplaySnapshot,
+    point: DisplayPoint,
+) -> DisplayPoint {
+    if caret_is_rtl(map, point) {
+        previous_word_start_or_newline(map, point)
+    } else {
+        next_word_end_or_newline(map, point)
+    }
+}
+
+pub fn visual_previous_subword_start_or_newline(
+    map: &DisplaySnapshot,
+    point: DisplayPoint,
+) -> DisplayPoint {
+    if caret_is_rtl(map, point) {
+        next_subword_end_or_newline(map, point)
+    } else {
+        previous_subword_start_or_newline(map, point)
+    }
+}
+
+pub fn visual_next_subword_end_or_newline(
+    map: &DisplaySnapshot,
+    point: DisplayPoint,
+) -> DisplayPoint {
+    if caret_is_rtl(map, point) {
+        previous_subword_start_or_newline(map, point)
+    } else {
+        next_subword_end_or_newline(map, point)
+    }
+}
+
+pub fn visual_left(map: &DisplaySnapshot, point: DisplayPoint) -> DisplayPoint {
+    if caret_is_rtl(map, point) {
+        right(map, point)
+    } else {
+        left(map, point)
+    }
+}
+
+pub fn visual_right(map: &DisplaySnapshot, point: DisplayPoint) -> DisplayPoint {
+    if caret_is_rtl(map, point) {
+        left(map, point)
+    } else {
+        right(map, point)
+    }
+}
+
+pub fn visual_saturating_left(map: &DisplaySnapshot, point: DisplayPoint) -> DisplayPoint {
+    if caret_is_rtl(map, point) {
+        saturating_right(map, point)
+    } else {
+        saturating_left(map, point)
+    }
+}
+
+pub fn visual_saturating_right(map: &DisplaySnapshot, point: DisplayPoint) -> DisplayPoint {
+    if caret_is_rtl(map, point) {
+        saturating_left(map, point)
+    } else {
+        saturating_right(map, point)
+    }
+}
+
+/// Move one visual caret stop while preserving bidi affinity in the selection goal.
+pub fn visual_neighbor(
+    map: &DisplaySnapshot,
+    point: DisplayPoint,
+    goal: SelectionGoal,
+    toward_right: bool,
+    text_layout_details: &TextLayoutDetails,
+) -> (DisplayPoint, SelectionGoal) {
+    let line = map.layout_row(point.row(), text_layout_details);
+    let current_x = match goal {
+        SelectionGoal::HorizontalPosition(x) => x.into(),
+        SelectionGoal::WrappedHorizontalPosition((_, x)) => x.into(),
+        SelectionGoal::HorizontalRange { end, .. } => end.into(),
+        _ => line.caret_x_for_index(point.column() as usize),
+    };
+
+    if let Some((index, next_x)) =
+        line.visual_neighbor_for_caret(point.column() as usize, current_x, toward_right)
+    {
+        let next = map.clip_point(
+            DisplayPoint::new(point.row(), index as u32),
+            if toward_right { Bias::Right } else { Bias::Left },
+        );
+        return (next, SelectionGoal::HorizontalPosition(next_x.into()));
+    }
+
+    let next = if line.bidi_x_ranges_for_range(0..line.len()).is_some() {
+        if toward_right {
+            visual_right(map, point)
+        } else {
+            visual_left(map, point)
+        }
+    } else if toward_right {
+        right(map, point)
+    } else {
+        left(map, point)
+    };
+    let next_line = map.layout_row(next.row(), text_layout_details);
+    let next_x = next_line.caret_x_for_index(next.column() as usize);
+    (next, SelectionGoal::HorizontalPosition(next_x.into()))
 }
 
 /// Returns a display point for the preceding displayed line (which might be a soft-wrapped line).

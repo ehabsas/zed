@@ -37,7 +37,7 @@ use gpui::{
     MouseEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, Stateful,
     StrikethroughStyle, StyleRefinement, StyledImage, StyledText, Subscription, Task, TextAlign,
     TextLayout, TextRun, TextStyle, TextStyleRefinement, UTF16Selection, WrappedLineLayout,
-    actions, canvas, img, point, quad, relative, size,
+    TextDirection, actions, canvas, img, natural_text_direction, point, quad, relative, size,
 };
 use language::{
     Bias, CharClassifier, Language, LanguageRegistry, OffsetUtf16, ResolvedHighlights, Rope,
@@ -2936,7 +2936,17 @@ impl Element for MarkdownElement {
                             let text_align_override = builder
                                 .table
                                 .current_cell_alignment()
-                                .and_then(alignment_to_text_align);
+                                .and_then(alignment_to_text_align)
+                                .or_else(|| {
+                                    parsed_markdown
+                                        .source()
+                                        .get(range.clone())
+                                        .map(|_| markdown_text_align(
+                                            parsed_markdown.source(),
+                                            range.clone(),
+                                            &parsed_markdown.events,
+                                        ))
+                                });
                             self.push_markdown_paragraph(
                                 &mut builder,
                                 range,
@@ -2948,7 +2958,17 @@ impl Element for MarkdownElement {
                             let text_align_override = builder
                                 .table
                                 .current_cell_alignment()
-                                .and_then(alignment_to_text_align);
+                                .and_then(alignment_to_text_align)
+                                .or_else(|| {
+                                    parsed_markdown
+                                        .source()
+                                        .get(range.clone())
+                                        .map(|_| markdown_text_align(
+                                            parsed_markdown.source(),
+                                            range.clone(),
+                                            &parsed_markdown.events,
+                                        ))
+                                });
                             self.push_markdown_heading(
                                 &mut builder,
                                 *level,
@@ -10022,6 +10042,74 @@ mod tests {
             &["indented code\n"],
         ),
         (
+/// Align each rendered Markdown text block using its first strong Unicode
+/// directional character. Inline code is removed using the parser's code events,
+/// rather than splitting source text on backticks.
+fn markdown_text_align(
+    source: &str,
+    range: Range<usize>,
+    events: &[(Range<usize>, MarkdownEvent)],
+) -> TextAlign {
+    let mut prose = String::with_capacity(range.len());
+    let mut cursor = range.start;
+
+    for (code_range, event) in events {
+        if !matches!(event, MarkdownEvent::Code | MarkdownEvent::SubstitutedCode(_))
+            || code_range.start < range.start
+            || code_range.end > range.end
+            || code_range.start < cursor
+        {
+            continue;
+        }
+
+        if let Some(text) = source.get(cursor..code_range.start) {
+            prose.push_str(text);
+        }
+        cursor = code_range.end;
+    }
+
+    if let Some(text) = source.get(cursor..range.end) {
+        prose.push_str(text);
+    }
+
+    match natural_text_direction(&prose) {
+        TextDirection::RightToLeft => TextAlign::Right,
+        TextDirection::LeftToRight => TextAlign::Left,
+    }
+}
+
+#[cfg(test)]
+mod markdown_direction_tests {
+    use super::*;
+
+    #[test]
+    fn markdown_blocks_ignore_inline_code_from_parser_events() {
+        for source in [
+            "English `مرحبا`",
+            "English ``مرحبا ` inside``",
+        ] {
+            let parsed = parse_markdown_with_options(source, false, false, false);
+            assert_eq!(
+                markdown_text_align(source, 0..source.len(), &parsed.events),
+                TextAlign::Left
+            );
+        }
+
+        let source = "مرحبا `English`";
+        let parsed = parse_markdown_with_options(source, false, false, false);
+        assert_eq!(
+            markdown_text_align(source, 0..source.len(), &parsed.events),
+            TextAlign::Right
+        );
+
+        let source = "مرحبا \` English";
+        let parsed = parse_markdown_with_options(source, false, false, false);
+        assert_eq!(
+            markdown_text_align(source, 0..source.len(), &parsed.events),
+            TextAlign::Right
+        );
+    }
+}
             289,
             "    1.  A paragraph\n        with two lines.\n\n            indented code\n\n        > A block quote.\n",
             &[

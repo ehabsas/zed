@@ -1022,6 +1022,13 @@ pub(crate) fn open_startup_request(
             return;
         };
 
+        // Explicit CLI paths should open on their own, without restoring the
+        // previous session's windows alongside the requested project.
+        if !requested.paths.is_empty() {
+            request.open(app_state, cx);
+            return;
+        }
+
         let mut requested = cx
             .spawn({
                 let fs = app_state.fs.clone();
@@ -1157,7 +1164,6 @@ impl RequestedPaths {
             wsl,
             open_behavior,
             dev_container,
-            env,
             cwd,
             ..
         } = request
@@ -1200,7 +1206,6 @@ impl RequestedPaths {
             reuses_windows: !paths.is_empty()
                 && diff_paths.is_empty()
                 && !dev_container
-                && env.is_none()
                 && matches!(
                     open_behavior,
                     cli::OpenBehavior::Default | cli::OpenBehavior::ExistingWindow
@@ -1217,14 +1222,13 @@ struct RequestedProject {
 }
 
 impl RequestedProject {
-    async fn new(fs: &dyn Fs, db: &workspace::WorkspaceDb, requested: &RequestedPaths) -> Self {
+    async fn new(fs: &dyn Fs, _db: &workspace::WorkspaceDb, requested: &RequestedPaths) -> Self {
         let paths = derive_paths_with_position(fs, &requested.paths)
             .await
             .into_iter()
             .map(|path| path.path)
             .collect::<Vec<_>>();
-        let mut joins_restored_windows =
-            requested.reuses_windows && !db.has_workspace_for_roots(&paths);
+        let mut joins_restored_windows = requested.reuses_windows;
         for path in &paths {
             if fs.is_dir(path).await {
                 joins_restored_windows = false;
@@ -1247,9 +1251,7 @@ impl RequestedProject {
         }
         let roots = resolved_paths(fs, roots).await;
         let outermost_roots = outermost_paths(&roots);
-        if outermost_roots.iter().all(|root| self.paths.contains(root))
-            && self.roots.iter().all(|path| outermost_roots.contains(path))
-        {
+        if requested_paths_match_roots(&self.paths, &outermost_roots) {
             return true;
         }
         PathList::new(&repository_paths(fs, &roots).await) == self.repositories
@@ -1264,18 +1266,46 @@ impl RequestedProject {
         if saved.location != SerializedWorkspaceLocation::Local {
             return None;
         }
-        if self.opens(fs, saved.paths.paths()).await {
+        // A window that will receive the requested files must be restored, not skipped.
+        if !self.joins_restored_windows && self.opens(fs, saved.paths.paths()).await {
             return None;
         }
         let mut project_groups = Vec::new();
         for group in std::mem::take(&mut multi_workspace.state.project_groups) {
             let key = ProjectGroupKey::from(group.clone());
-            if key.host().is_some() || !self.opens(fs, key.path_list().paths()).await {
+            if key.host().is_some()
+                || self.joins_restored_windows
+                || !self.opens(fs, key.path_list().paths()).await
+            {
                 project_groups.push(group);
             }
         }
         multi_workspace.state.project_groups = project_groups;
         Some(multi_workspace)
+    }
+}
+
+fn requested_paths_match_roots(paths: &[PathBuf], roots: &[PathBuf]) -> bool {
+    !paths.is_empty()
+        && paths.iter().all(|path| roots.iter().any(|root| path.starts_with(root)))
+}
+
+#[cfg(test)]
+mod requested_paths_match_roots_tests {
+    use super::*;
+
+    #[test]
+    fn every_requested_file_must_belong_to_a_restored_root() {
+        let roots = vec![PathBuf::from("/workspace")];
+        let paths = vec![PathBuf::from("/workspace/src/main.rs")];
+        assert!(requested_paths_match_roots(&paths, &roots));
+
+        let paths = vec![
+            PathBuf::from("/workspace/src/main.rs"),
+            PathBuf::from("/other/file.rs"),
+        ];
+        assert!(!requested_paths_match_roots(&paths, &roots));
+        assert!(!requested_paths_match_roots(&[], &roots));
     }
 }
 
@@ -1319,7 +1349,6 @@ async fn restore_local_windows(
     };
 
     let mut error_count = 0;
-    let mut restored_in_time = true;
     for multi_workspace in windows_to_restore.into_iter().flatten() {
         let saved = multi_workspace.active_workspace;
         let state = multi_workspace.state;
@@ -1353,20 +1382,10 @@ async fn restore_local_windows(
             .boxed_local()
             .fuse();
         let restored = futures::select_biased! {
-            restored = restoring => Some(restored),
-            () = restore_wait => None,
-        };
-        match restored {
-            Some(Ok(window)) => {
-                window
-                    .update(cx, |_, window, _| window.activate_window())
-                    .log_err();
-            }
-            Some(Err(error)) => {
-                log::error!("Failed to restore workspace: {error:#}");
-                error_count += 1;
-            }
-            None => {
+            restored = restoring => restored,
+            () = restore_wait => {
+                // Show the window early, but keep waiting: dispatching the CLI open
+                // before restoration finishes creates a second window.
                 let window = restored_project
                     .get()
                     .and_then(|project| cx.update(|cx| window_of_project(project, cx)));
@@ -1374,13 +1393,19 @@ async fn restore_local_windows(
                     window
                         .update(cx, |_, window, _| window.activate_window())
                         .log_err();
-                    cx.spawn(async move |_| {
-                        restoring.await.log_err();
-                    })
-                    .detach();
                 }
-                restored_in_time = false;
-                break;
+                restoring.await
+            }
+        };
+        match restored {
+            Ok(window) => {
+                window
+                    .update(cx, |_, window, _| window.activate_window())
+                    .log_err();
+            }
+            Err(error) => {
+                log::error!("Failed to restore workspace: {error:#}");
+                error_count += 1;
             }
         }
     }
@@ -1388,7 +1413,7 @@ async fn restore_local_windows(
         let message = restore_errors_message(error_count);
         cx.update(|cx| show_toast_in_active_workspace(&message, cx));
     }
-    restored_in_time
+    true
 }
 
 fn window_of_project(project: EntityId, cx: &App) -> Option<WindowHandle<MultiWorkspace>> {

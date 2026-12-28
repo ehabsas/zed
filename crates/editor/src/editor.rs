@@ -5246,13 +5246,19 @@ impl Editor {
             let linked_edits = this.linked_edits_for_selections(Arc::from(""), cx);
 
             let display_map = this.display_map.update(cx, |map, cx| map.snapshot(cx));
+            let text_layout_details = this.text_layout_details(window, cx);
             let mut selections = this.selections.all::<MultiBufferPoint>(&display_map);
             for selection in &mut selections {
                 if selection.is_empty() {
                     let old_head = selection.head();
-                    let mut new_head =
-                        movement::left(&display_map, old_head.to_display_point(&display_map))
-                            .to_point(&display_map);
+                    let (new_head_display, goal) = movement::visual_neighbor(
+                        &display_map,
+                        old_head.to_display_point(&display_map),
+                        selection.goal,
+                        false,
+                        &text_layout_details,
+                    );
+                    let mut new_head = new_head_display.to_point(&display_map);
                     if let Some((buffer, line_buffer_range)) = display_map
                         .buffer_snapshot()
                         .buffer_line_for_row(MultiBufferRow(old_head.row))
@@ -5264,7 +5270,11 @@ impl Editor {
                             }
                             IndentKind::Tab => NonZeroU32::new(1).unwrap(),
                         };
-                        if old_head.column <= indent_size.len && old_head.column > 0 {
+                        if new_head.row == old_head.row
+                            && new_head.column < old_head.column
+                            && old_head.column <= indent_size.len
+                            && old_head.column > 0
+                        {
                             let indent_len = indent_len.get();
                             new_head = cmp::min(
                                 new_head,
@@ -5276,7 +5286,7 @@ impl Editor {
                         }
                     }
 
-                    selection.set_head(new_head, SelectionGoal::None);
+                    selection.set_head(new_head, goal);
                 }
             }
 
@@ -5299,13 +5309,20 @@ impl Editor {
             return;
         }
         self.transact(window, cx, |this, window, cx| {
+            let text_layout_details = this.text_layout_details(window, cx);
             this.change_selections(Default::default(), window, cx, |s| {
                 s.move_with(&mut |map, selection| {
                     if selection.is_empty() {
-                        let cursor = movement::right(map, selection.head());
+                        let (cursor, goal) = movement::visual_neighbor(
+                            map,
+                            selection.head(),
+                            selection.goal,
+                            true,
+                            &text_layout_details,
+                        );
                         selection.end = cursor;
                         selection.reversed = true;
-                        selection.goal = SelectionGoal::None;
+                        selection.goal = goal;
                     }
                 })
             });
